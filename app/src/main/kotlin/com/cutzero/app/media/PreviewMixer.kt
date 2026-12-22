@@ -1,16 +1,29 @@
 package com.cutzero.app.media
 
 import android.content.Context
+import android.os.Handler
 import android.util.Log
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.AudioProcessorChain
+import androidx.media3.common.audio.SonicAudioProcessor
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SilenceMediaSource
 import com.cutzero.app.model.AudioClip
@@ -20,8 +33,9 @@ import kotlin.math.roundToLong
 /**
  * Plays the audio tracks alongside the video preview. Each lane is one gapless playlist where the
  * empty stretches are silence, so a lane's position is simply the timeline position.
+ * Tests pass [listener] to receive the finished sound.
  */
-class PreviewMixer(private val context: Context) {
+class PreviewMixer(private val context: Context, private val listener: TeeAudioProcessor.AudioBufferSink? = null) {
     private val lanes = mutableMapOf<Int, Lane>()
     private var ready = false
     private var lastAt = -1L
@@ -39,6 +53,12 @@ class PreviewMixer(private val context: Context) {
         val byLane = audio.groupBy { it.lane }
         lanes.keys.filter { it !in byLane }.forEach { lanes.remove(it)?.release() }
         byLane.forEach { (lane, clips) -> lanes.getOrPut(lane) { Lane() }.load(clips.sortedBy { it.atMs }, atMs) }
+    }
+
+    /** Applies new loudness, fades and effects without interrupting what is playing. */
+    fun update(audio: List<AudioClip>) {
+        val byLane = audio.groupBy { it.lane }
+        lanes.forEach { (lane, player) -> player.update(byLane[lane].orEmpty()) }
     }
 
     fun prepare(atMs: Long) {
@@ -90,7 +110,7 @@ class PreviewMixer(private val context: Context) {
 
     private inner class Lane {
         /** One playlist entry. [clip] is null for silence. */
-        private inner class Part(val clip: AudioClip?, val startMs: Long, val durationMs: Long)
+        private inner class Part(var clip: AudioClip?, val startMs: Long, val durationMs: Long)
 
         private var parts = emptyList<Part>()
         private var wantsPlay = false
@@ -102,9 +122,16 @@ class PreviewMixer(private val context: Context) {
         private var waitMs = MIN_SYNC_GAP_MS
         private var checkLead = false
 
-        // Player volume stops at 100%, so anything above that is boosted in the sound itself.
+        // Read by the playback thread, which handles sound slightly before it is heard.
         @Volatile
-        private var boost = 1f
+        private var sounds = emptyMap<String, AudioClip>()
+
+        @Volatile
+        private var feeding: AudioClip? = null
+        private val fx = FxProcessor { feeding?.let { sounds[it.id] ?: it }?.fxSettings ?: FxSettings() }
+
+        // Player volume stops at 100%, so anything above that is boosted in the sound itself.
+        private val boost = GainProcessor { feeding?.let { sounds[it.id] ?: it }?.boost ?: 1f }
 
         private val player = ExoPlayer.Builder(
             context,
@@ -112,10 +139,21 @@ class PreviewMixer(private val context: Context) {
                 override fun buildAudioSink(
                     context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean,
                 ): AudioSink = DefaultAudioSink.Builder(context)
-                    .setAudioProcessors(arrayOf(GainProcessor { boost }))
+                    .setAudioProcessorChain(SpeedFirst(listOfNotNull(fx, boost, listener?.let(::TeeAudioProcessor))))
                     .build()
+
+                override fun buildAudioRenderers(
+                    context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
+                    enableDecoderFallback: Boolean, audioSink: AudioSink, eventHandler: Handler,
+                    eventListener: AudioRendererEventListener, out: ArrayList<Renderer>,
+                ) {
+                    out += ClipAudioRenderer(context, mediaCodecSelector, eventHandler, eventListener, audioSink) { id ->
+                        feeding = sounds[id]
+                        fx.startClip()
+                    }
+                }
             },
-        ).build().apply {
+        ).setLoadControl(smallBuffers(8)).build().apply {
             // Audio extracted from a video must not start a second video decoder.
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
@@ -128,7 +166,20 @@ class PreviewMixer(private val context: Context) {
             })
         }
 
+        fun update(clips: List<AudioClip>) {
+            val byId = clips.associateBy { it.id }
+            parts.forEach { part -> part.clip = part.clip?.let { byId[it.id] ?: it } }
+            sounds = byId
+            applyGain()
+        }
+
         fun load(clips: List<AudioClip>, atMs: Long) {
+            if (parts.mapNotNull { it.clip?.placement() } == clips.map { it.placement() }) {
+                update(clips)
+                seek(atMs)
+                return
+            }
+            sounds = clips.associateBy { it.id }
             val list = mutableListOf<Part>()
             var t = 0L
             for (clip in clips) {
@@ -143,8 +194,8 @@ class PreviewMixer(private val context: Context) {
         }
 
         private fun Part.toSource(files: MediaSource.Factory): MediaSource {
-            if (clip == null) return SilenceMediaSource.Factory().setDurationUs(durationMs * 1000).createMediaSource()
-            return files.createMediaSource(clip.toMediaItem())
+            val sound = clip ?: return SilenceMediaSource.Factory().setDurationUs(durationMs * 1000).createMediaSource()
+            return files.createMediaSource(sound.toMediaItem())
         }
 
         fun prepare(atMs: Long) {
@@ -204,6 +255,7 @@ class PreviewMixer(private val context: Context) {
             nextSync = now + waitMs
             seek(atMs + leadMs)
         }
+
         private fun position(): Long {
             val part = parts.getOrNull(player.currentMediaItemIndex) ?: return 0
             return part.startMs + (player.currentPosition / (part.clip?.speed ?: 1f).toDouble()).roundToLong()
@@ -211,7 +263,6 @@ class PreviewMixer(private val context: Context) {
 
         private fun applySettings() {
             val clip = parts.getOrNull(player.currentMediaItemIndex)?.clip
-            boost = (clip?.volume ?: 1f).coerceAtLeast(1f)
             player.playbackParameters = PlaybackParameters(clip?.speed ?: 1f)
             applyGain()
         }
@@ -219,7 +270,7 @@ class PreviewMixer(private val context: Context) {
         fun applyGain() {
             val part = parts.getOrNull(player.currentMediaItemIndex) ?: return
             val clip = part.clip ?: return
-            player.volume = if (silenced) 0f else (clip.gainAt(position() - part.startMs) / boost).coerceIn(0f, 1f)
+            player.volume = if (silenced) 0f else (clip.gainAt(position() - part.startMs) / clip.boost).coerceIn(0f, 1f)
         }
 
         fun release() = player.release()
@@ -235,9 +286,67 @@ class PreviewMixer(private val context: Context) {
     }
 }
 
+private val AudioClip.boost get() = volume.coerceAtLeast(1f)
+
+/** Changes the speed before anything else, which is the order the export uses too. */
+private class SpeedFirst(then: List<AudioProcessor>) : AudioProcessorChain {
+    private val sonic = SonicAudioProcessor()
+    private val all = arrayOf(sonic, *then.toTypedArray())
+
+    override fun getAudioProcessors(): Array<AudioProcessor> = all
+
+    override fun applyPlaybackParameters(playbackParameters: PlaybackParameters): PlaybackParameters {
+        sonic.setSpeed(playbackParameters.speed)
+        sonic.setPitch(playbackParameters.pitch)
+        return playbackParameters
+    }
+
+    override fun applySkipSilenceEnabled(skipSilenceEnabled: Boolean) = false
+
+    override fun getMediaDuration(playoutDuration: Long) =
+        if (sonic.isActive) sonic.getMediaDuration(playoutDuration) else playoutDuration
+
+    override fun getSkippedOutputFrameCount() = 0L
+}
+
+/**
+ * Reports which clip the next sound belongs to, at the exact point where it starts. The player's own
+ * callback comes when a clip is heard, which is too late: its first moments are already processed.
+ */
+private class ClipAudioRenderer(
+    context: Context, selector: MediaCodecSelector, handler: Handler, listener: AudioRendererEventListener,
+    sink: AudioSink, private val onClip: (id: String?) -> Unit,
+) : MediaCodecAudioRenderer(context, selector, handler, listener, sink) {
+    private val periods = HashMap<Long, Any>()
+
+    override fun onStreamChanged(
+        formats: Array<out Format>, startPositionUs: Long, offsetUs: Long, mediaPeriodId: MediaSource.MediaPeriodId,
+    ) {
+        periods[offsetUs] = mediaPeriodId.periodUid
+        super.onStreamChanged(formats, startPositionUs, offsetUs, mediaPeriodId)
+    }
+
+    override fun onOutputStreamOffsetUsChanged(outputStreamOffsetUs: Long) {
+        super.onOutputStreamOffsetUsChanged(outputStreamOffsetUs)
+        val index = periods[outputStreamOffsetUs]?.let { timeline.getIndexOfPeriod(it) } ?: C.INDEX_UNSET
+        onClip(
+            if (index == C.INDEX_UNSET) null
+            else timeline.getWindow(timeline.getPeriod(index, Timeline.Period()).windowIndex, Timeline.Window()).mediaItem.mediaId,
+        )
+    }
+}
+
+/** Files on the phone load instantly, so a few seconds of buffer is plenty and saves a lot of memory. */
+fun smallBuffers(megabytes: Int): LoadControl = DefaultLoadControl.Builder()
+    .setBufferDurationsMs(2_500, 8_000, 150, 300)
+    .setTargetBufferBytes(megabytes shl 20)
+    .setPrioritizeTimeOverSizeThresholds(false)
+    .build()
+
 /** The part of the source file this clip uses. */
 fun AudioClip.toMediaItem(untilMs: Long = endMs): MediaItem = MediaItem.Builder()
     .setUri(uri)
+    .setMediaId(id)
     .setClippingConfiguration(
         MediaItem.ClippingConfiguration.Builder()
             .setStartPositionMs(startMs)
