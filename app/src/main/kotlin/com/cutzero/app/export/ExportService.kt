@@ -1,5 +1,7 @@
 package com.cutzero.app.export
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,11 +10,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import com.cutzero.app.MainActivity
 import com.cutzero.app.R
 import com.cutzero.app.cutZero
@@ -41,23 +43,29 @@ class ExportController(private val context: Context) {
     val state: StateFlow<ExportState> = _state.asStateFlow()
     private var pending: Project? = null
 
+    // Set while an export runs, so the next launch can tell that the app was closed in the middle of one.
+    private val marks = context.getSharedPreferences("export", Context.MODE_PRIVATE)
+
     fun start(project: Project) {
         if (_state.value is ExportState.Running) return
         pending = project
         _state.value = ExportState.Running(project.id, 0)
+        marks.edit().putBoolean(RUNNING, true).apply()
         try {
-            ContextCompat.startForegroundService(context, Intent(context, ExportService::class.java))
+            // Always called from the export screen, so a plain start is allowed. Unlike a foreground start,
+            // Android does not close the app if the notification can't be shown.
+            context.startService(Intent(context, ExportService::class.java))
         } catch (e: IllegalStateException) {
             Log.e("CutZero", "Could not start the export service", e)
             pending = null
-            _state.value = ExportState.Failed(project.id, "Android blocked the export from starting. Please try again.")
+            update(ExportState.Failed(project.id, "Android blocked the export from starting. Please try again."))
         }
     }
 
     fun cancel() {
         context.stopService(Intent(context, ExportService::class.java))
         pending = null
-        _state.value = ExportState.Idle
+        update(ExportState.Idle)
     }
 
     fun clear() {
@@ -68,6 +76,33 @@ class ExportController(private val context: Context) {
 
     internal fun update(state: ExportState) {
         _state.value = state
+        if (state !is ExportState.Running) marks.edit().putBoolean(RUNNING, false).apply()
+    }
+
+    /** Why the app was closed during the last export, or null when it wasn't. Answers only once. */
+    fun interruption(): String? {
+        if (_state.value is ExportState.Running || !marks.getBoolean(RUNNING, false)) return null
+        marks.edit().putBoolean(RUNNING, false).apply()
+        val exit = if (Build.VERSION.SDK_INT >= 30) {
+            context.getSystemService(ActivityManager::class.java)
+                .getHistoricalProcessExitReasons(null, 0, 1).firstOrNull()
+        } else {
+            null
+        }
+        val why = when (exit?.reason) {
+            ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED ->
+                "CutZero was closed before the export finished."
+            ApplicationExitInfo.REASON_LOW_MEMORY ->
+                "Your phone ran out of memory. Close other apps, or export at 720p and 30 fps."
+            ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE, ApplicationExitInfo.REASON_ANR ->
+                "CutZero hit a problem. Try 720p at 30 fps.\n\nDetails: ${exit.description.orEmpty().take(200)}"
+            else -> "The export was cut short. Please try again."
+        }
+        return "$why\n\nYour project is safe."
+    }
+
+    private companion object {
+        const val RUNNING = "running"
     }
 }
 
@@ -83,12 +118,14 @@ class ExportService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, "Video export", NotificationManager.IMPORTANCE_LOW),
         )
-        val type = when {
-            android.os.Build.VERSION.SDK_INT >= 35 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            android.os.Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            else -> 0
+        try {
+            // Not "media processing": androidx.core 1.17 drops that type, and Android 15+ then closes the app.
+            val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
+            ServiceCompat.startForeground(this, NOTIFICATION, notification(0), type)
+        } catch (e: Exception) {
+            // The export still works while CutZero stays open. It only loses the protection in the background.
+            Log.w("CutZero", "Exporting without a notification", e)
         }
-        ServiceCompat.startForeground(this, NOTIFICATION, notification(0), type)
 
         val exports = cutZero.exports
         val project = exports.takePending()
@@ -105,6 +142,9 @@ class ExportService : Service() {
                 ExportState.Done(project.id, video)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: OutOfMemoryError) {
+                Log.e("CutZero", "Export ran out of memory", e)
+                ExportState.Failed(project.id, "Your phone ran out of memory. Close other apps, or export at 720p and 30 fps.")
             } catch (e: Exception) {
                 Log.e("CutZero", "Export failed", e)
                 ExportState.Failed(

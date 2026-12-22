@@ -37,8 +37,10 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.cutzero.app.media.FxProcessor
 import com.cutzero.app.media.GainProcessor
 import com.cutzero.app.media.TextFrameOverlay
+import com.cutzero.app.media.fxSettings
 import com.cutzero.app.media.soundSourceFactory
 import com.cutzero.app.media.toMediaItem
 import com.cutzero.app.model.AudioClip
@@ -161,7 +163,9 @@ class Exporter(private val context: Context) {
                         .setMuxerFactory(InAppMp4Muxer.Factory(::cleanMetadata))
                         .setAssetLoaderFactory(
                             DefaultAssetLoaderFactory(
-                                context, DefaultDecoderFactory.Builder(context).build(), Clock.DEFAULT,
+                                context,
+                                DefaultDecoderFactory.Builder(context).setEnableDecoderFallback(true).build(),
+                                Clock.DEFAULT,
                                 soundSourceFactory(context), DataSourceBitmapLoader.Builder(context).build(),
                             ),
                         )
@@ -236,7 +240,9 @@ class Exporter(private val context: Context) {
         val item = EditedMediaItem.Builder(toMediaItem(until))
             .setRemoveVideo(true)
             // The gain follows the whole clip, so a fade-out cut off by the end of the video isn't moved.
-            .setEffects(Effects(listOf(GainProcessor { clip.gainAt(it / 1000) }), emptyList()))
+            .setEffects(
+                Effects(listOf(FxProcessor { clip.fxSettings }, GainProcessor { clip.gainAt(it / 1000) }), emptyList()),
+            )
         if (speed != 1f) item.setSpeed(ConstantSpeed(speed))
         return item.build()
     }
