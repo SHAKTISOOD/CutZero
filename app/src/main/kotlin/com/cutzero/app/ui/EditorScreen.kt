@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Gradient
@@ -80,6 +82,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -90,7 +93,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -115,7 +120,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-private enum class Panel { Trim, Speed, Volume, Fade, Style, Voice }
+private enum class Panel { Trim, Speed, Volume, Fade, Fx, Style, Voice }
 
 private val SOUND_TYPES = arrayOf("audio/*", "application/ogg")
 
@@ -152,7 +157,7 @@ fun EditorScreen(
     // Close panels that don't apply to what is selected now.
     LaunchedEffect(sound?.id, text?.id) {
         val fits = when (panel) {
-            Panel.Fade -> sound != null
+            Panel.Fade, Panel.Fx -> sound != null
             Panel.Style -> text != null
             Panel.Speed -> sound == null && text == null
             Panel.Trim, Panel.Volume -> text == null
@@ -185,7 +190,7 @@ fun EditorScreen(
             Header(
                 resolution = vm.project?.resolution ?: 1080,
                 onResolution = vm::setResolution,
-                canExport = clips.isNotEmpty() && !vm.recording,
+                canExport = clips.isNotEmpty() && vm.ready && !vm.recording,
                 onBack = { if (vm.recording) vm.stopRecording() else onBack() },
                 onExport = onExport,
             )
@@ -197,6 +202,7 @@ fun EditorScreen(
                 if (vm.project != null && clips.isEmpty()) {
                     Text("Tap + to add videos or photos", color = TextLo, fontSize = 16.sp)
                 }
+                PreviewStatus(vm, Modifier.align(Alignment.TopCenter))
             }
             Transport(vm)
 
@@ -266,6 +272,7 @@ fun EditorScreen(
                             Panel.Trim -> AudioTrimPanel(sound, vm, close)
                             Panel.Volume -> AudioVolumePanel(sound, vm, close)
                             Panel.Fade -> FadePanel(sound, vm, close)
+                            Panel.Fx -> FxPanel(sound, vm, close)
                             else -> Unit
                         }
                         text != null -> if (open == Panel.Style) TextStylePanel(text, vm, close)
@@ -283,6 +290,7 @@ fun EditorScreen(
                         Tool("Split", Icons.Rounded.VerticalSplit, idle, onClick = vm::split)
                         Tool("Trim", Icons.Rounded.ContentCut, idle, open == Panel.Trim) { toggle(Panel.Trim) }
                         Tool("Volume", Icons.AutoMirrored.Rounded.VolumeUp, idle, open == Panel.Volume) { toggle(Panel.Volume) }
+                        Tool("Audio FX", Icons.Rounded.AutoFixHigh, idle, open == Panel.Fx) { toggle(Panel.Fx) }
                         Tool(
                             if (sound.muted) "Unmute" else "Mute",
                             if (sound.muted) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff, idle,
@@ -416,7 +424,33 @@ private fun Preview(vm: EditorViewModel, aspect: AspectRatio) {
         update = { it.keepScreenOn = vm.playing },
         onRelease = { it.player = null },
     )
+    // A still picture covers the short wait until the video decoder has started. It is dimmed because the
+    // gallery's picture can be from another moment of the video.
+    val first = vm.clips.firstOrNull()
+    if (!vm.firstFrameShown && first != null) {
+        val thumbnails = LocalContext.current.cutZero.thumbnails
+        val poster by produceState<ImageBitmap?>(null, first.uri) { value = thumbnails.poster(first) }
+        poster?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, alpha = 0.5f) }
+    }
     TextLayer(vm, Modifier.fillMaxSize())
+    }
+}
+
+/** Tells the user what is still going on in the background. Everything stays usable meanwhile. */
+@Composable
+private fun PreviewStatus(vm: EditorViewModel, modifier: Modifier) {
+    val percent = LocalContext.current.cutZero.proxies.percent
+    val text = when {
+        !vm.ready -> "Checking your files…"
+        percent != null -> "Smoothing preview… $percent%"
+        else -> return
+    }
+    Row(
+        modifier.padding(top = 8.dp).clip(RoundedCornerShape(50)).background(Color(0xCC101016)).padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(Modifier.size(12.dp), color = Amber, strokeWidth = 2.dp)
+        Text(text, Modifier.padding(start = 8.dp), color = TextHi, fontSize = 12.sp)
     }
 }
 
@@ -493,7 +527,7 @@ private fun Tool(
 private fun VideoPanel(panel: Panel, clip: Clip, vm: EditorViewModel, onClose: () -> Unit) {
     Column {
         when (panel) {
-            Panel.Fade, Panel.Style, Panel.Voice -> Unit
+            Panel.Fade, Panel.Fx, Panel.Style, Panel.Voice -> Unit
             Panel.Trim -> {
                 var range by remember(clip) { mutableStateOf(clip.startMs.toFloat()..clip.endMs.toFloat()) }
                 val length = ((range.endInclusive - range.start) / clip.speed).roundToLong()

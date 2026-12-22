@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.cutzero.app.data.Thumbnails
 import com.cutzero.app.data.Waveforms
 import com.cutzero.app.model.AudioClip
+import com.cutzero.app.model.AudioFx
 import com.cutzero.app.model.AudioKind
 import com.cutzero.app.model.Clip
 import com.cutzero.app.model.LayerItem
@@ -530,7 +531,9 @@ fun Timeline(
                     if (item is AudioClip) drawWave(item, rect, pxPerMs, waveforms)
                     val label = when (item) {
                         is TextClip -> "T  ${item.text.replace('\n', ' ')}"
-                        is AudioClip -> if (item.muted) "Muted  ${item.name}" else item.name
+                        is AudioClip -> listOfNotNull(
+                            "Muted".takeIf { item.muted }, item.fx.label.takeIf { item.fx != AudioFx.None }, item.name,
+                        ).joinToString("  •  ")
                     }
                     val pad = 7.dp.toPx()
                     val from = max(left, 0f) + pad
@@ -650,9 +653,8 @@ private fun DrawScope.drawFrames(clip: Clip, rect: Rect, pxPerMs: Float, thumbna
     while (true) {
         val x = zeroX + i * cell
         if (x >= min(rect.right, size.width)) break
-        thumbnails.get(clip, (i * cell / pxPerSourceMs).toLong())?.let {
-            drawCropped(it, x, rect.top, cell, rect.height)
-        }
+        val frame = thumbnails.get(clip, (i * cell / pxPerSourceMs).toLong()) ?: thumbnails.standIn(clip.uri)
+        if (frame != null) drawCropped(frame, x, rect.top, cell, rect.height)
         i++
     }
 }

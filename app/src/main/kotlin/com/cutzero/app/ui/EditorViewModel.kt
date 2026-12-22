@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -17,11 +18,14 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import com.cutzero.app.cutZero
 import com.cutzero.app.media.PreviewMixer
 import com.cutzero.app.media.VoiceRecorder
 import com.cutzero.app.media.hasHeadphones
+import com.cutzero.app.media.smallBuffers
 import com.cutzero.app.model.AudioClip
 import com.cutzero.app.model.AudioKind
 import com.cutzero.app.model.Clip
@@ -32,6 +36,7 @@ import com.cutzero.app.model.Project
 import com.cutzero.app.model.TEXT_DEFAULT_MS
 import com.cutzero.app.model.TextClip
 import com.cutzero.app.model.bestLane
+import com.cutzero.app.model.checked
 import com.cutzero.app.model.locate
 import com.cutzero.app.model.moveAudio
 import com.cutzero.app.model.moveText
@@ -44,8 +49,12 @@ import com.cutzero.app.model.startOf
 import com.cutzero.app.model.totalMs
 import com.cutzero.app.model.trimmed
 import kotlin.math.roundToLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /** Everything undo and redo can bring back. */
@@ -64,6 +73,10 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
         private set
     var importing by mutableStateOf(false)
         private set
+
+    /** Set once the video player has drawn something. Until then the screen shows a still picture. */
+    var firstFrameShown by mutableStateOf(false)
+        private set
     var message by mutableStateOf<String?>(null)
 
     /** Timeline time under the playhead. Changes every frame, so read it only while drawing. */
@@ -74,6 +87,14 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
     private var redoStack by mutableStateOf<List<Edit>>(emptyList())
     val canUndo get() = undoStack.isNotEmpty()
     val canRedo get() = redoStack.isNotEmpty()
+
+    private val proxies = services.proxies
+    private var loadedVersion = 0
+    private var droppedFrames = 0
+    private var checking = false
+
+    /** False while newly picked files are still being checked. */
+    val ready: Boolean get() = clips.all { it.ready }
 
     val clips: List<Clip> get() = project?.clips.orEmpty()
     val audio: List<AudioClip> get() = project?.audio.orEmpty()
@@ -104,7 +125,9 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
 
     private var onScreen = false
 
-    val player: ExoPlayer = ExoPlayer.Builder(app)
+    // Media3 picks the phone's hardware decoder first. The fallback only matters if that one is busy or broken.
+    val player: ExoPlayer = ExoPlayer.Builder(app, DefaultRenderersFactory(app).setEnableDecoderFallback(true))
+        .setLoadControl(smallBuffers(48))
         .setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
             /* handleAudioFocus= */ true,
@@ -113,9 +136,25 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
         .build()
 
     init {
+        player.addAnalyticsListener(object : AnalyticsListener {
+            /** A clip that keeps dropping frames on this phone gets a lighter copy for the preview. */
+            override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+                if (proxies.working || !player.isPlaying) return
+                this@EditorViewModel.droppedFrames += droppedFrames
+                if (this@EditorViewModel.droppedFrames < TOO_MANY_DROPPED) return
+                this@EditorViewModel.droppedFrames = 0
+                clips.getOrNull(player.currentMediaItemIndex)?.takeIf { it.ready && it.type == ClipType.Video }
+                    ?.let(proxies::wantSmoother)
+            }
+        })
         player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                firstFrameShown = true
+            }
+
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 playing = playWhenReady
+                if (!playWhenReady && loadedVersion != proxies.version) refreshPlayer()
                 // A pause for any reason, such as a phone call or the end of the video, ends the take.
                 if (!playWhenReady && recording) stopRecording()
             }
@@ -144,6 +183,12 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
             override fun onPlayerError(error: PlaybackException) {
                 Log.w("CutZero", "Preview error", error)
                 player.pause()
+                if (proxies.working && onScreen) {
+                    // Most likely the phone can't decode both at once. The preview always comes first.
+                    proxies.pause()
+                    player.prepare()
+                    return
+                }
                 val index = player.currentMediaItemIndex
                 selectedId = clips.getOrNull(index)?.id
                 message = if (error.errorCode in 2000..2999) {
@@ -159,8 +204,73 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
                 project = loaded
                 loadPlayer()
                 mixer.load(audio, playheadMs)
+                checkClips()
             }
         }
+        viewModelScope.launch {
+            snapshotFlow { proxies.version }.collect { if (!player.playWhenReady && it != loadedVersion) refreshPlayer() }
+        }
+    }
+
+    /** Finishes newly picked clips while the editor is already in use. */
+    private fun checkClips() {
+        if (checking) return
+        checking = true
+        viewModelScope.launch {
+            val failed = HashSet<String>()
+            // Two at a time keeps the phone responsive.
+            val slots = Semaphore(2)
+            while (true) {
+                val waiting = clips.filter { (!it.ready || (it.type == ClipType.Video && it.width == 0)) && it.uri !in failed }
+                    .distinctBy { it.uri }
+                if (waiting.isEmpty()) break
+                waiting.map { clip ->
+                    launch {
+                        slots.withPermit {
+                            try {
+                                val found = services.importer.check(clip)
+                                rewrite { if (it.uri == clip.uri) it.checked(found) else it }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w("CutZero", "Could not read a picked file", e)
+                                failed += clip.uri
+                                if (!clip.ready) rewrite { if (it.uri == clip.uri) null else it }
+                            }
+                        }
+                    }
+                }.joinAll()
+            }
+            checking = false
+            val gone = failed.count { uri -> clips.none { it.uri == uri } }
+            importMessage(gone)?.let { message = it }
+            proxies.want(clips)
+        }
+    }
+
+    /** Changes clips everywhere, undo history included, without adding an undo step. */
+    private fun rewrite(change: (Clip) -> Clip?) {
+        fun Edit.changed() = copy(clips = clips.mapNotNull(change))
+        undoStack = undoStack.map { it.changed() }
+        redoStack = redoStack.map { it.changed() }
+        val next = clips.mapNotNull(change)
+        saveProject { it.copy(clips = next) }
+        playheadMs = playheadMs.coerceIn(0, next.totalMs())
+        refreshPlayer()
+    }
+
+    /** Swaps only the player's items that changed, so the rest keeps playing. */
+    private fun refreshPlayer() {
+        if (cleared) return
+        loadedVersion = proxies.version
+        val items = clips.map { it.toMediaItem() }
+        if (items.size != player.mediaItemCount) {
+            loadPlayer()
+            return
+        }
+        val changed = items.indices.filter { items[it] != player.getMediaItemAt(it) }
+        changed.forEach { player.replaceMediaItem(it, items[it]) }
+        if (player.currentMediaItemIndex in changed) seekPlayer()
     }
 
     // Playback
@@ -179,10 +289,12 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
             player.prepare()
             seekPlayer()
         }
+        proxies.setActive(true)
     }
 
     fun onStop() {
         onScreen = false
+        proxies.setActive(false)
         stopRecording()
         player.pause()
         player.stop()
@@ -317,6 +429,7 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
     }
 
     private fun loadPlayer() {
+        loadedVersion = proxies.version
         player.setMediaItems(clips.map { it.toMediaItem() })
         if (clips.isEmpty()) return
         seekPlayer()
@@ -390,7 +503,7 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
     /** Copies a video clip's sound to an audio track and mutes the clip, so it isn't heard twice. */
     fun extractAudio(id: String) {
         val index = clips.indexOfFirst { it.id == id }
-        val clip = clips.getOrNull(index)?.takeIf { it.hasAudio } ?: return
+        val clip = clips.getOrNull(index)?.takeIf { it.hasAudio && it.ready } ?: return
         val at = clips.startOf(index)
         val lane = audio.bestLane(at, clip.durationMs)
         if (audio.roomAt(lane, at) < clip.durationMs) {
@@ -405,6 +518,9 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
         commit(edit.copy(clips = clips.map { if (it.id == id) it.copy(volume = 0f) else it }, audio = audio + sound))
         selectedId = sound.id
     }
+
+    /** Lets a sound change be heard while a slider moves. Call [replace] with the final version to keep it. */
+    fun previewSound(clip: AudioClip) = mixer.update(audio.map { if (it.id == clip.id) clip else it })
 
     /** Saves a trimmed or changed audio or text item. */
     fun replace(item: LayerItem) {
@@ -512,10 +628,13 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
         if (uris.isEmpty() || importing) return
         viewModelScope.launch {
             importing = true
-            val result = services.importer.import(uris)
+            val result = services.importer.quick(uris)
             importing = false
             message = importMessage(result.failed)
-            if (result.clips.isNotEmpty()) commit(clips + result.clips, clips.totalMs())
+            if (result.clips.isNotEmpty()) {
+                commit(clips + result.clips, clips.totalMs())
+                checkClips()
+            }
         }
     }
 
@@ -543,6 +662,13 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
         val ids = next.clips.map { it.id } + next.audio.map { it.id } + next.texts.map { it.id }
         if (selectedId !in ids) selectedId = null
         if (cleared) return
+        if (next.clips == before.clips && next.texts == before.texts &&
+            next.audio.map { it.placement() } == before.audio.map { it.placement() }
+        ) {
+            // Loudness, fades and effects change while the project keeps playing.
+            mixer.update(next.audio)
+            return
+        }
         player.pause()
         playheadMs = playhead.coerceIn(0, next.clips.totalMs())
         if (next.audio != before.audio) mixer.load(next.audio, playheadMs)
@@ -566,8 +692,10 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
     }
 
     private fun Clip.toMediaItem(): MediaItem {
-        val item = MediaItem.Builder().setUri(uri).setMediaId(id)
+        val item = MediaItem.Builder().setUri(proxies.previewUri(uri)).setMediaId(id)
         if (type == ClipType.Photo) {
+            // A camera photo can take 200 MB to decode. Its smaller copy is ready a moment later.
+            if (!ready) item.setUri(services.importer.blank)
             item.setMimeType("image/jpeg").setImageDurationMs(endMs - startMs)
         } else {
             item.setClippingConfiguration(
@@ -584,6 +712,7 @@ class EditorViewModel(app: Application, saved: SavedStateHandle) : AndroidViewMo
     private companion object {
         const val END_GUARD_MS = 50L
         const val MAX_UNDO = 100
+        const val TOO_MANY_DROPPED = 60
         const val MIN_ROOM_MS = 1_000L
         const val TRACKS_FULL = "All audio tracks are full here. Move or delete an audio clip first."
     }

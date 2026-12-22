@@ -70,9 +70,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cutzero.app.media.TextPainter
 import com.cutzero.app.model.AudioClip
+import com.cutzero.app.model.AudioFx
+import com.cutzero.app.model.MAX_ECHO_DECAY
+import com.cutzero.app.model.MAX_ECHO_MS
 import com.cutzero.app.model.MAX_FADE_MS
 import com.cutzero.app.model.MAX_TEXT_SIZE
 import com.cutzero.app.model.MAX_VOLUME
+import com.cutzero.app.model.MIN_ECHO_MS
 import com.cutzero.app.model.MIN_TEXT_SIZE
 import com.cutzero.app.model.TextClip
 import com.cutzero.app.model.TextFont
@@ -232,6 +236,46 @@ fun FadePanel(clip: AudioClip, vm: EditorViewModel, onClose: () -> Unit) {
     PanelTitle("Fade", "", onClose)
     LabeledSlider("Fade in", "%.1f s".format(tenths(fadeIn) / 1000f), fadeIn, 0f..longest, { fadeIn = it }, ::save)
     LabeledSlider("Fade out", "%.1f s".format(tenths(fadeOut) / 1000f), fadeOut, 0f..longest, { fadeOut = it }, ::save)
+}
+
+@Composable
+fun FxPanel(clip: AudioClip, vm: EditorViewModel, onClose: () -> Unit) {
+    var amount by remember(clip) { mutableFloatStateOf(clip.fxAmount) }
+    var delay by remember(clip) { mutableFloatStateOf(clip.echoDelayMs.toFloat()) }
+    var decay by remember(clip) { mutableFloatStateOf(clip.echoDecay) }
+    fun edited() = clip.copy(
+        fxAmount = (amount * 100).roundToInt() / 100f,
+        echoDelayMs = (delay / 10).roundToInt() * 10, echoDecay = (decay * 100).roundToInt() / 100f,
+    )
+    fun save() = vm.replace(edited())
+    PanelTitle("Audio FX", if (clip.fx == AudioFx.None) "" else clip.fx.label, onClose)
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()).padding(end = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        AudioFx.entries.forEach { fx ->
+            val on = clip.fx == fx
+            OptionChip(on, { vm.replace(clip.copy(fx = fx)) }) {
+                Text(fx.label, color = if (on) Amber else TextHi, fontSize = 15.sp)
+            }
+        }
+    }
+    if (clip.fx == AudioFx.None) {
+        Text(
+            "Pick a sound, then press play. You can change it while it plays.",
+            Modifier.padding(top = 10.dp, bottom = 6.dp), color = TextLo, fontSize = 13.sp,
+        )
+        return
+    }
+    LabeledSlider("Intensity", "${(amount * 100).roundToInt()}%", amount, 0f..1f, { amount = it; vm.previewSound(edited()) }, ::save)
+    if (clip.fx == AudioFx.Echo) {
+        LabeledSlider(
+            "Delay", "%.2f s".format(delay / 1000), delay, MIN_ECHO_MS.toFloat()..MAX_ECHO_MS.toFloat(), { delay = it }, ::save,
+        )
+        LabeledSlider(
+            "Repeats", "${(decay * 100).roundToInt()}%", decay, 0f..MAX_ECHO_DECAY, { decay = it; vm.previewSound(edited()) }, ::save,
+        )
+    }
 }
 
 private fun tenths(ms: Float): Long = (ms / 100).roundToLong() * 100

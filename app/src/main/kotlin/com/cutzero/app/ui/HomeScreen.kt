@@ -97,6 +97,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     val importing = MutableStateFlow(false)
     val created = MutableStateFlow<String?>(null)
     val message = MutableStateFlow<String?>(null)
+    val interrupted = MutableStateFlow(app.cutZero.exports.interruption())
 
     init {
         viewModelScope.launch { store.load() }
@@ -106,7 +107,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         if (uris.isEmpty() || importing.value) return
         viewModelScope.launch {
             importing.value = true
-            val result = getApplication<Application>().cutZero.importer.import(uris)
+            val result = getApplication<Application>().cutZero.importer.quick(uris)
             message.value = importMessage(result.failed)
             if (result.clips.isNotEmpty()) {
                 val now = System.currentTimeMillis()
@@ -263,6 +264,15 @@ fun HomeScreen(onOpen: (String) -> Unit, vm: HomeViewModel = viewModel()) {
             confirmButton = { TextButton({ vm.message.value = null }) { Text("OK") } },
             title = { Text("Some files were skipped") },
             text = { Text(text) },
+        )
+    }
+    val interrupted by vm.interrupted.collectAsStateWithLifecycle()
+    interrupted?.let { why ->
+        AlertDialog(
+            onDismissRequest = { vm.interrupted.value = null },
+            confirmButton = { TextButton({ vm.interrupted.value = null }) { Text("OK") } },
+            title = { Text("Your last export didn’t finish") },
+            text = { Text(why) },
         )
     }
     deleting?.let { project ->
