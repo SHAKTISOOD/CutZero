@@ -13,7 +13,6 @@ import androidx.compose.runtime.setValue
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.max
 import kotlinx.coroutines.CancellationException
@@ -72,7 +71,7 @@ class Waveforms(private val context: Context, private val scope: CoroutineScope)
         scope.launch(Dispatchers.Main) {
             while (true) {
                 val uri = queue.firstOrNull { it !in loaded } ?: break
-                val cache = File(cacheDir, key(uri))
+                val cache = withContext(Dispatchers.IO) { File(cacheDir, MediaKey.of(context, uri)) }
                 val saved = withContext(Dispatchers.IO) { if (cache.exists()) cache.readBytes() else null }
                 val wave = if (saved != null) Waveform(saved, saved.size) else Waveform(ByteArray(4096), 0)
                 loaded[uri] = wave
@@ -98,9 +97,6 @@ class Waveforms(private val context: Context, private val scope: CoroutineScope)
             running = false
         }
     }
-
-    private fun key(uri: String) =
-        MessageDigest.getInstance("SHA-1").digest(uri.toByteArray()).joinToString("") { "%02x".format(it) }
 
     private suspend fun decode(uri: String, into: Waveform, onProgress: () -> Unit) = withContext(Dispatchers.Default) {
         val extractor = MediaExtractor()

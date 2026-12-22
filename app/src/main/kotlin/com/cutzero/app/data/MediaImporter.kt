@@ -6,9 +6,11 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
+import com.cutzero.app.R
 import com.cutzero.app.model.AudioClip
 import com.cutzero.app.model.AudioKind
 import com.cutzero.app.model.Clip
@@ -20,6 +22,9 @@ import java.util.UUID
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -29,21 +34,57 @@ data class ImportResult(val clips: List<Clip>, val failed: Int)
 class MediaImporter(private val context: Context) {
     private val mediaDir = File(context.filesDir, "media")
 
-    suspend fun import(uris: List<Uri>): ImportResult = withContext(Dispatchers.IO) {
-        mediaDir.mkdirs()
-        val clips = uris.mapNotNull { uri ->
-            ensureActive()
-            try {
-                val mime = context.contentResolver.getType(uri).orEmpty()
-                if (mime.startsWith("image/")) importPhoto(uri) else importVideo(uri)
-            } catch (e: Exception) {
-                Log.w("CutZero", "Could not import a file", e)
-                null
-            }
-        }
+    /** A black picture that stands in for a photo until its own copy is ready. */
+    val blank: Uri = Uri.parse("android.resource://${context.packageName}/${R.drawable.blank}")
+
+    /**
+     * Makes clips from what the gallery already knows, without opening the files, so the editor can
+     * open straight away. The clips come back not [Clip.ready]; [check] finishes them in the background.
+     */
+    suspend fun quick(uris: List<Uri>): ImportResult = withContext(Dispatchers.IO) {
+        val clips = uris.map { uri -> async { quick(uri) } }.awaitAll().filterNotNull()
         ImportResult(clips, uris.size - clips.size)
     }
 
+    private fun quick(uri: Uri): Clip? = try {
+        val resolver = context.contentResolver
+        try {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            // check() makes a copy instead, while the editor is already open.
+        }
+        if (resolver.getType(uri).orEmpty().startsWith("image/")) {
+            Clip(uri = uri.toString(), type = ClipType.Photo, sourceDurationMs = PHOTO_MAX_MS, endMs = PHOTO_DEFAULT_MS, ready = false)
+        } else {
+            val known = galleryDuration(uri)
+            if (known > 0) {
+                Clip(uri = uri.toString(), type = ClipType.Video, sourceDurationMs = known, endMs = known, hasAudio = true, ready = false)
+            } else {
+                describeVideo(uri).copy(ready = false)
+            }
+        }
+    } catch (e: Exception) {
+        Log.w("CutZero", "Could not import a file", e)
+        null
+    }
+
+    private fun galleryDuration(uri: Uri): Long = try {
+        context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DURATION), null, null, null)
+            ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0L } ?: 0L
+    } catch (_: Exception) {
+        0L
+    }
+
+    /** Reads the real details of a picked file. Throws when the phone can't read it. */
+    suspend fun check(clip: Clip): Clip = withContext(Dispatchers.IO) {
+        val uri = Uri.parse(clip.uri)
+        if (clip.type == ClipType.Photo) {
+            if (uri.scheme == "file") clip else importPhoto(uri)
+        } else {
+            val found = describeVideo(uri)
+            if (keepsAccess(uri)) found else found.copy(uri = copyOf(uri).toString())
+        }
+    }
     /**
      * Copies a sound file into the project, so it keeps working if the original is moved or was
      * streamed from a cloud folder. Returns null when the phone can't read it.
@@ -98,6 +139,7 @@ class MediaImporter(private val context: Context) {
      * low for 50 MP+ camera shots and covers HEIC and WebP.
      */
     private fun importPhoto(uri: Uri): Clip {
+        mediaDir.mkdirs()
         val bitmap = ImageDecoder.decodeBitmap(
             ImageDecoder.createSource(context.contentResolver, uri),
         ) { decoder, info, _ ->
@@ -116,46 +158,53 @@ class MediaImporter(private val context: Context) {
         )
     }
 
-    private fun importVideo(uri: Uri): Clip {
+    private fun describeVideo(uri: Uri): Clip {
         val retriever = MediaMetadataRetriever()
-        val duration: Long
-        val hasAudio: Boolean
         try {
             retriever.setDataSource(context, uri)
-            duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+            fun number(key: Int) = retriever.extractMetadata(key)?.toLongOrNull() ?: 0L
+            val duration = number(MediaMetadataRetriever.METADATA_KEY_DURATION)
             val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
             require(duration > 0 && hasVideo == "yes") { "Not a playable video" }
+            val w = number(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH).toInt()
+            val h = number(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT).toInt()
+            val sideways = number(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) % 180 != 0L
+            return Clip(
+                uri = uri.toString(), type = ClipType.Video, sourceDurationMs = duration, endMs = duration,
+                hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes",
+                width = if (sideways) h else w, height = if (sideways) w else h,
+            )
         } finally {
             retriever.release()
         }
-        return Clip(
-            uri = keepAccess(uri).toString(),
-            type = ClipType.Video,
-            sourceDurationMs = duration,
-            endMs = duration,
-            hasAudio = hasAudio,
-        )
     }
 
-    /** Keeps read access across restarts, or copies the file when the provider won't allow that. */
-    private fun keepAccess(uri: Uri): Uri = try {
-        context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        uri
-    } catch (_: SecurityException) {
+    /** Whether the file can still be read after a restart, straight from the gallery. */
+    private fun keepsAccess(uri: Uri) = uri.scheme != "content" ||
+        context.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri }
+
+    /** Only for the rare app that shares a video once and then takes the access back. */
+    private suspend fun copyOf(uri: Uri): Uri {
+        mediaDir.mkdirs()
         val file = File(mediaDir, "${UUID.randomUUID()}.mp4")
         try {
             context.contentResolver.openInputStream(uri)!!.use { input ->
-                file.outputStream().use { input.copyTo(it, 1 shl 20) }
+                file.outputStream().use { out ->
+                    val block = ByteArray(1 shl 20)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = input.read(block)
+                        if (n < 0) break
+                        out.write(block, 0, n)
+                    }
+                }
             }
         } catch (e: Exception) {
             file.delete()
             throw e
         }
-        Uri.fromFile(file)
+        return Uri.fromFile(file)
     }
-
     private fun even(v: Float): Int = (v.roundToInt() / 2 * 2).coerceAtLeast(2)
 
     private companion object {
