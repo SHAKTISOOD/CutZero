@@ -16,6 +16,20 @@ sealed interface LayerItem {
 
 enum class AudioKind { Music, Extracted, Voice }
 
+/** One-tap sounds for an audio clip. The names are saved in projects, so they must not change. */
+enum class AudioFx(val label: String) {
+    None("None"),
+    Studio("Studio"),
+    Echo("Echo"),
+    Hall("Reverb"),
+    Bass("Bass boost"),
+    Crisp("Crisp voice"),
+    Radio("Lo-fi radio"),
+    Deep("Deep"),
+    Chipmunk("Chipmunk"),
+    Denoise("Reduce noise"),
+}
+
 @Serializable
 data class AudioClip(
     override val id: String = UUID.randomUUID().toString(),
@@ -34,8 +48,17 @@ data class AudioClip(
     val muted: Boolean = false,
     val fadeInMs: Long = 0,
     val fadeOutMs: Long = 0,
+    val fx: AudioFx = AudioFx.None,
+    /** Intensity of [fx], from 0 to 1. */
+    val fxAmount: Float = DEFAULT_FX_AMOUNT,
+    val echoDelayMs: Int = 300,
+    /** How much of each echo is left in the next one. */
+    val echoDecay: Float = 0.4f,
 ) : LayerItem {
     override val durationMs: Long get() = ((endMs - startMs) / speed.toDouble()).roundToLong()
+
+    /** The clip without anything that can change while it plays: loudness, fades and effects. */
+    fun placement() = AudioClip(id, uri, name, kind, sourceDurationMs, startMs, endMs, atMs, lane, speed)
 
     /** Loudness multiplier [offsetMs] into the clip. The preview and the export both use this. */
     fun gainAt(offsetMs: Long): Float {
@@ -78,6 +101,10 @@ const val MAX_LANES = 4
 const val TEXT_DEFAULT_MS = 3_000L
 const val MAX_VOLUME = 2f
 const val MAX_FADE_MS = 5_000L
+const val DEFAULT_FX_AMOUNT = 0.75f
+const val MIN_ECHO_MS = 80
+const val MAX_ECHO_MS = 1_000
+const val MAX_ECHO_DECAY = 0.8f
 const val MIN_TEXT_SIZE = 0.03f
 const val MAX_TEXT_SIZE = 0.3f
 

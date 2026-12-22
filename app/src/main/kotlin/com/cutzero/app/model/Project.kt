@@ -29,6 +29,11 @@ data class Clip(
     val speed: Float = 1f,
     val volume: Float = 1f,
     val hasAudio: Boolean = false,
+    /** Size as viewed, or 0 when not known yet. */
+    val width: Int = 0,
+    val height: Int = 0,
+    /** False while the file is still being checked, right after it was picked. */
+    val ready: Boolean = true,
 ) {
     /** Time this clip takes up on the timeline, after speed is applied. */
     val durationMs: Long get() = ((endMs - startMs) / speed.toDouble()).roundToLong()
@@ -49,6 +54,17 @@ data class Project(
     val highQuality: Boolean = true,
 ) {
     val durationMs: Long get() = clips.totalMs()
+}
+
+/** Fills in what a background check found out about this clip's file, keeping any edits made meanwhile. */
+fun Clip.checked(found: Clip): Clip {
+    val end = if (endMs >= sourceDurationMs || endMs > found.sourceDurationMs) found.sourceDurationMs else endMs
+    return if (type == ClipType.Photo) copy(uri = found.uri, ready = true)
+    else copy(
+        uri = found.uri, sourceDurationMs = found.sourceDurationMs, endMs = end,
+        startMs = startMs.coerceAtMost((end - MIN_CLIP_MS).coerceAtLeast(0)),
+        hasAudio = found.hasAudio, width = found.width, height = found.height, ready = true,
+    )
 }
 
 const val MIN_CLIP_MS = 200L
